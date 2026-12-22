@@ -75,6 +75,7 @@ function stepDoublePendulumRK4(s: DPState, dt: number): DPState {
 export const PENDULUM_POS = { x: 4, y: 0.28, z: -9.5 };
 export const GANTRY_POS = { x: -13.5, y: 0, z: -24 };
 export const OBSERVATORY_POS = { x: 58, y: 6.2, z: -6 };
+export const livePendulumDeltaDeg = { value: 0.2 };
 
 export default function WorldAnomalies() {
   const pendulumEpoch = useWorldStore((s) => s.pendulumEpoch);
@@ -109,6 +110,18 @@ export default function WorldAnomalies() {
   );
   const dpBufA = useMemo(() => new Float32Array(120 * 3), []);
   const dpBufB = useMemo(() => new Float32Array(120 * 3), []);
+  const dpAttrA = useMemo(() => {
+    const attr = new THREE.BufferAttribute(dpBufA, 3);
+    dpGeoA.setAttribute('position', attr);
+    dpGeoA.setDrawRange(0, 0);
+    return attr;
+  }, [dpBufA, dpGeoA]);
+  const dpAttrB = useMemo(() => {
+    const attr = new THREE.BufferAttribute(dpBufB, 3);
+    dpGeoB.setAttribute('position', attr);
+    dpGeoB.setDrawRange(0, 0);
+    return attr;
+  }, [dpBufB, dpGeoB]);
   const dpPtsA = useRef<{ x: number; y: number; z: number }[]>([]);
   const dpPtsB = useRef<{ x: number; y: number; z: number }[]>([]);
   const dpStateA = useRef<DPState>({ th1: 2.05, th2: 1.72, w1: 0, w2: 0 });
@@ -317,8 +330,8 @@ export default function WorldAnomalies() {
       dpBufA[i * 3 + 1] = p.y;
       dpBufA[i * 3 + 2] = p.z;
     }
-    dpGeoA.setAttribute('position', new THREE.BufferAttribute(dpBufA.subarray(0, dpPtsA.current.length * 3), 3));
-    dpGeoA.attributes.position!.needsUpdate = true;
+    dpAttrA.needsUpdate = true;
+    dpGeoA.setDrawRange(0, dpPtsA.current.length);
 
     for (let i = 0; i < dpPtsB.current.length; i++) {
       const p = dpPtsB.current[i]!;
@@ -326,8 +339,12 @@ export default function WorldAnomalies() {
       dpBufB[i * 3 + 1] = p.y;
       dpBufB[i * 3 + 2] = p.z;
     }
-    dpGeoB.setAttribute('position', new THREE.BufferAttribute(dpBufB.subarray(0, dpPtsB.current.length * 3), 3));
-    dpGeoB.attributes.position!.needsUpdate = true;
+    dpAttrB.needsUpdate = true;
+    dpGeoB.setDrawRange(0, dpPtsB.current.length);
+
+    const dTh1 = Math.abs(dpStateA.current.th1 - dpStateB.current.th1);
+    const dTh2 = Math.abs(dpStateA.current.th2 - dpStateB.current.th2);
+    livePendulumDeltaDeg.value = ((dTh1 + dTh2) * 180) / Math.PI;
 
     // --- 2. Free-Fall Crane Gantry (Anvil vs Hollow Sphere) ---
     const gs = gantryState.current;

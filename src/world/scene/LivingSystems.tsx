@@ -26,6 +26,7 @@ import {
 import { useWorldStore, type StationId } from '@/world/store';
 import { worldAudio } from '@/world/audio';
 import { getWrongRuleColor } from '@/schema/ruleSchema';
+import { livePendulumDeltaDeg, OBSERVATORY_POS } from './WorldAnomalies';
 
 interface InputState {
   forward: boolean;
@@ -55,8 +56,11 @@ export default function LivingSystems() {
   const frWheelRef = useRef<THREE.Mesh>(null);
 
   const trafficRefs = useRef<(THREE.Group | null)[]>([]);
+  const trafficHeadlightMatsRef = useRef<(THREE.MeshBasicMaterial | null)[]>([]);
   const pedRefs = useRef<(THREE.Group | null)[]>([]);
+  const pedPhoneRefs = useRef<(THREE.Mesh | null)[]>([]);
   const propRefs = useRef<(THREE.Mesh | null)[]>([]);
+  const brakingBarrierMatRef = useRef<THREE.MeshBasicMaterial>(null);
 
   const realBallRef = useRef<THREE.Mesh>(null);
   const wrongBallRef = useRef<THREE.Mesh>(null);
@@ -132,6 +136,18 @@ export default function LivingSystems() {
   const fpsCounter = useRef({ frames: 0, last: performance.now(), fps: 60 });
   const trailBufR = useMemo(() => new Float32Array(180 * 3), []);
   const trailBufW = useMemo(() => new Float32Array(180 * 3), []);
+  const trailAttrR = useMemo(() => {
+    const attr = new THREE.BufferAttribute(trailBufR, 3);
+    realTrailGeo.setAttribute('position', attr);
+    realTrailGeo.setDrawRange(0, 0);
+    return attr;
+  }, [trailBufR, realTrailGeo]);
+  const trailAttrW = useMemo(() => {
+    const attr = new THREE.BufferAttribute(trailBufW, 3);
+    wrongTrailGeo.setAttribute('position', attr);
+    wrongTrailGeo.setDrawRange(0, 0);
+    return attr;
+  }, [trailBufW, wrongTrailGeo]);
 
   // Reset anomaly / projectiles / props smoothly when rule or epoch changes
   useEffect(() => {
@@ -437,17 +453,20 @@ export default function LivingSystems() {
       }
 
       // Pedestrians walking sidewalks smoothly
+      const isBlackout = storeState.sunState === 'blackout';
       const peds = pedsRef.current;
       for (let i = 0; i < peds.length; i++) {
         const ped = peds[i]!;
         const nearPier = Math.hypot(ped.x - PIER_ORIGIN.x, ped.z - PIER_ORIGIN.z) < 26;
-        ped.lookingAtAnomaly = isCustomAnomaly && nearPier;
+        ped.lookingAtAnomaly = isBlackout || (isCustomAnomaly && nearPier);
         if (!ped.lookingAtAnomaly) {
           ped.z += ped.dir * ped.speed * dt;
           if (ped.z > 58) ped.dir = -1;
           if (ped.z < -58) ped.dir = 1;
           ped.yaw = ped.dir > 0 ? 0 : Math.PI;
           ped.walkPhase += dt * 7;
+        } else if (isBlackout) {
+          ped.yaw = Math.atan2(OBSERVATORY_POS.x - ped.x, OBSERVATORY_POS.z - ped.z);
         } else {
           ped.yaw = Math.atan2(PIER_ORIGIN.x - ped.x, PIER_ORIGIN.z - ped.z);
         }
@@ -517,7 +536,7 @@ export default function LivingSystems() {
     }
 
     if (cruiserGroupRef.current) {
-      cruiserGroupRef.current.position.set(c.x, c.y + 0.52, c.z);
+      cruiserGroupRef.current.position.set(c.x, c.y + 0.55, c.z);
       cruiserGroupRef.current.rotation.set(c.pitch, c.yaw, 0);
       if (flWheelRef.current) flWheelRef.current.rotation.y = c.steer;
       if (frWheelRef.current) frWheelRef.current.rotation.y = c.steer;
@@ -526,11 +545,14 @@ export default function LivingSystems() {
       cruiserBrakeMatRef.current.color.set(c.braking ? '#ff2a4b' : '#7a1929');
     }
 
+    const isBlackoutVisual = storeState.sunState === 'blackout';
     trafficRef.current.forEach((tc, i) => {
       const g = trafficRefs.current[i];
       if (!g) return;
       g.position.set(tc.x, tc.y + 0.55, tc.z);
       g.rotation.y = tc.yaw;
+      const hl = trafficHeadlightMatsRef.current[i];
+      if (hl) hl.color.set(isBlackoutVisual ? '#ffffff' : '#fef08a');
     });
 
     pedsRef.current.forEach((ped, i) => {
@@ -539,6 +561,8 @@ export default function LivingSystems() {
       const gy = getGroundHeight(ped.x, ped.z);
       g.position.set(ped.x, gy + Math.abs(Math.sin(ped.walkPhase)) * 0.04, ped.z);
       g.rotation.y = ped.yaw;
+      const phone = pedPhoneRefs.current[i];
+      if (phone) phone.visible = isBlackoutVisual;
     });
 
     propsRef.current.forEach((pr, i) => {
@@ -559,8 +583,8 @@ export default function LivingSystems() {
       trailBufR[i * 3 + 1] = pt.y;
       trailBufR[i * 3 + 2] = pt.z;
     }
-    realTrailGeo.setAttribute('position', new THREE.BufferAttribute(trailBufR.subarray(0, lenR * 3), 3));
-    realTrailGeo.attributes.position!.needsUpdate = true;
+    trailAttrR.needsUpdate = true;
+    realTrailGeo.setDrawRange(0, lenR);
 
     const lenW = Math.min(180, prjW.trail.length);
     for (let i = 0; i < lenW; i++) {
@@ -569,8 +593,16 @@ export default function LivingSystems() {
       trailBufW[i * 3 + 1] = pt.y;
       trailBufW[i * 3 + 2] = pt.z;
     }
-    wrongTrailGeo.setAttribute('position', new THREE.BufferAttribute(trailBufW.subarray(0, lenW * 3), 3));
-    wrongTrailGeo.attributes.position!.needsUpdate = true;
+    trailAttrW.needsUpdate = true;
+    wrongTrailGeo.setDrawRange(0, lenW);
+
+    // Reality Lens (Hold V): fade wrong-rule trails/barriers ghostly, crisp true-physics trail
+    const lensOn = storeState.realityLensActive;
+    (realTrailLine.material as THREE.LineBasicMaterial).opacity = lensOn ? 1.0 : 0.9;
+    (wrongTrailLine.material as THREE.LineBasicMaterial).opacity = lensOn ? 0.25 : 0.95;
+    if (brakingBarrierMatRef.current) {
+      brakingBarrierMatRef.current.opacity = lensOn ? 0.06 : 0.14;
+    }
 
     // Spring-damped follow camera
     const targetDist = p.inCar ? 10.5 : 7.6;
@@ -653,7 +685,7 @@ export default function LivingSystems() {
         apexWrong: prjW.apexY - PIER_ORIGIN.y,
         rangeReality: prjR.range,
         rangeWrong: prjW.range,
-        pendulumDeltaDeg: storeState.pendulumOffsetDeg,
+        pendulumDeltaDeg: livePendulumDeltaDeg.value,
         fps: fpsCounter.current.fps,
         drawCalls: gl.info.render.calls,
       });
@@ -680,20 +712,20 @@ export default function LivingSystems() {
         {/* Dark slate tech-jacket */}
         <mesh castShadow position={[0, 1.15, 0]}>
           <boxGeometry args={[0.52, 0.68, 0.28]} />
-          <meshStandardMaterial color="#1f2937" roughness={0.6} />
+          <meshStandardMaterial color="#2c3545" roughness={0.55} />
         </mesh>
         <mesh ref={leftArmRef} castShadow position={[-0.36, 1.12, 0]}>
           <boxGeometry args={[0.15, 0.6, 0.16]} />
-          <meshStandardMaterial color="#1f2937" roughness={0.6} />
+          <meshStandardMaterial color="#2c3545" roughness={0.55} />
         </mesh>
         <mesh ref={rightArmRef} castShadow position={[0.36, 1.12, 0]}>
           <boxGeometry args={[0.15, 0.6, 0.16]} />
-          <meshStandardMaterial color="#1f2937" roughness={0.6} />
+          <meshStandardMaterial color="#2c3545" roughness={0.55} />
         </mesh>
         {/* Head & luminous cyan/amber visor */}
         <mesh castShadow position={[0, 1.66, 0]}>
           <boxGeometry args={[0.32, 0.34, 0.32]} />
-          <meshStandardMaterial color="#334155" roughness={0.45} />
+          <meshStandardMaterial color="#475569" roughness={0.45} />
         </mesh>
         <mesh position={[0, 1.67, -0.17]}>
           <boxGeometry args={[0.26, 0.1, 0.04]} />
@@ -702,10 +734,10 @@ export default function LivingSystems() {
       </group>
 
       {/* Drivable Coastal Cruiser (Electric Coupe) */}
-      <group ref={cruiserGroupRef} position={[PARKED_CAR_SPAWN.x, 0.52, PARKED_CAR_SPAWN.z]}>
+      <group ref={cruiserGroupRef} position={[PARKED_CAR_SPAWN.x, 0.55, PARKED_CAR_SPAWN.z]}>
         <mesh castShadow receiveShadow position={[0, 0.2, 0]}>
           <boxGeometry args={[2.0, 0.62, 4.35]} />
-          <meshStandardMaterial color="#273244" roughness={0.3} metalness={0.65} />
+          <meshStandardMaterial color="#475569" roughness={0.28} metalness={0.62} />
         </mesh>
         <mesh castShadow position={[0, 0.68, 0.25]}>
           <boxGeometry args={[1.68, 0.52, 2.15]} />
@@ -763,7 +795,12 @@ export default function LivingSystems() {
           </mesh>
           <mesh position={[-0.58, 0.08, 1.94]}>
             <boxGeometry args={[0.38, 0.12, 0.04]} />
-            <meshBasicMaterial color="#fef08a" />
+            <meshBasicMaterial
+              ref={(el) => {
+                trafficHeadlightMatsRef.current[i] = el;
+              }}
+              color="#fef08a"
+            />
           </mesh>
           <mesh position={[0.58, 0.08, 1.94]}>
             <boxGeometry args={[0.38, 0.12, 0.04]} />
@@ -792,6 +829,17 @@ export default function LivingSystems() {
           <mesh castShadow position={[0, 1.48, 0]}>
             <sphereGeometry args={[0.18, 8, 8]} />
             <meshStandardMaterial color="#cbd5e1" roughness={0.7} />
+          </mesh>
+          <mesh
+            ref={(el) => {
+              pedPhoneRefs.current[i] = el;
+            }}
+            visible={false}
+            position={[0.24, 1.38, 0.34]}
+            rotation={[-0.35, 0, 0]}
+          >
+            <boxGeometry args={[0.1, 0.18, 0.025]} />
+            <meshBasicMaterial color="#7dd3fc" />
           </mesh>
         </group>
       ))}
@@ -845,6 +893,7 @@ export default function LivingSystems() {
         <mesh position={[0, 2.2, 0]}>
           <planeGeometry args={[15, 1.2]} />
           <meshBasicMaterial
+            ref={brakingBarrierMatRef}
             color="#f59e0b"
             transparent
             opacity={0.14}

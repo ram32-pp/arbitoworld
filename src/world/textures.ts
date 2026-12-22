@@ -23,6 +23,7 @@ export interface WorldTextureBundle {
   concrete: PBRSet;
   facades: FacadeSet[];
   signs: Record<string, THREE.CanvasTexture>;
+  lampPool: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -60,7 +61,7 @@ function buildAsphalt(): PBRSet {
   const rtx = cRough.getContext('2d')!;
   const btx = cBump.getContext('2d')!;
 
-  ctx.fillStyle = '#1b1f27';
+  ctx.fillStyle = '#343c4b';
   ctx.fillRect(0, 0, size, size);
   rtx.fillStyle = '#c8c8c8';
   rtx.fillRect(0, 0, size, size);
@@ -69,7 +70,7 @@ function buildAsphalt(): PBRSet {
 
   // Darker tire-wear tracks (slightly smoother roughness so dusk sunlight glints!)
   for (const tx of [120, 200, 312, 392]) {
-    ctx.fillStyle = 'rgba(10,12,16,0.34)';
+    ctx.fillStyle = 'rgba(20,24,32,0.28)';
     ctx.fillRect(tx - 24, 0, 48, size);
     rtx.fillStyle = 'rgba(110,110,110,0.48)';
     rtx.fillRect(tx - 22, 0, 44, size);
@@ -79,8 +80,8 @@ function buildAsphalt(): PBRSet {
   for (let i = 0; i < 6500; i++) {
     const x = rng() * size;
     const y = rng() * size;
-    const lum = 22 + Math.floor(rng() * 34);
-    ctx.fillStyle = `rgb(${lum},${lum + 2},${lum + 6})`;
+    const lum = 46 + Math.floor(rng() * 34);
+    ctx.fillStyle = `rgb(${lum},${lum + 6},${lum + 16})`;
     ctx.fillRect(x, y, 2, 2);
 
     const b = 95 + Math.floor(rng() * 75);
@@ -132,7 +133,7 @@ function buildTravertine(): PBRSet {
   const rtx = cRough.getContext('2d')!;
   const btx = cBump.getContext('2d')!;
 
-  ctx.fillStyle = '#393d45';
+  ctx.fillStyle = '#4a4f5c';
   ctx.fillRect(0, 0, size, size);
   rtx.fillStyle = '#b8b8b8';
   rtx.fillRect(0, 0, size, size);
@@ -143,8 +144,8 @@ function buildTravertine(): PBRSet {
   const step = size / tiles;
   for (let r = 0; r < tiles; r++) {
     for (let c = 0; c < tiles; c++) {
-      const tone = Math.floor(54 + (rng() - 0.5) * 18);
-      ctx.fillStyle = `rgb(${tone + 6}, ${tone + 4}, ${tone})`;
+      const tone = Math.floor(84 + (rng() - 0.5) * 18);
+      ctx.fillStyle = `rgb(${tone}, ${tone + 5}, ${tone + 14})`;
       ctx.fillRect(c * step + 2, r * step + 2, step - 4, step - 4);
 
       const rr = Math.floor(145 + rng() * 55);
@@ -183,7 +184,7 @@ function buildConcrete(): PBRSet {
   const rtx = cRough.getContext('2d')!;
   const btx = cBump.getContext('2d')!;
 
-  ctx.fillStyle = '#2d333d';
+  ctx.fillStyle = '#475060';
   ctx.fillRect(0, 0, size, size);
   rtx.fillStyle = '#d4d4d4';
   rtx.fillRect(0, 0, size, size);
@@ -192,7 +193,7 @@ function buildConcrete(): PBRSet {
 
   // Horizontal formwork seams
   for (let y = 0; y < size; y += 64) {
-    ctx.fillStyle = 'rgba(10,12,16,0.3)';
+    ctx.fillStyle = 'rgba(20,24,34,0.28)';
     ctx.fillRect(0, y, size, 2);
     btx.fillStyle = '#404040';
     btx.fillRect(0, y, size, 2);
@@ -201,8 +202,8 @@ function buildConcrete(): PBRSet {
   for (let i = 0; i < 1800; i++) {
     const x = rng() * size;
     const y = rng() * size;
-    const shade = 38 + Math.floor(rng() * 26);
-    ctx.fillStyle = `rgba(${shade},${shade + 2},${shade + 6},0.4)`;
+    const shade = 64 + Math.floor(rng() * 28);
+    ctx.fillStyle = `rgba(${shade},${shade + 7},${shade + 18},0.4)`;
     ctx.fillRect(x, y, 2, 2);
   }
 
@@ -298,14 +299,34 @@ function buildSign(title: string, subtitle: string, accent: string): THREE.Canva
   return tex;
 }
 
+function buildLampPool(): THREE.CanvasTexture {
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  const half = size / 2;
+  const g = ctx.createRadialGradient(half, half, 2, half, half, half);
+  g.addColorStop(0, 'rgba(253, 224, 138, 0.72)');
+  g.addColorStop(0.35, 'rgba(245, 158, 11, 0.34)');
+  g.addColorStop(0.7, 'rgba(245, 158, 11, 0.09)');
+  g.addColorStop(1, 'rgba(245, 158, 11, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export function createWorldTextures(): WorldTextureBundle {
   const asphalt = buildAsphalt();
   const travertine = buildTravertine();
   const concrete = buildConcrete();
   const facades = [
-    buildFacade(101, '#262c36', 4, 6),
-    buildFacade(202, '#2d2b30', 5, 5),
-    buildFacade(303, '#222a34', 6, 4),
+    buildFacade(101, '#2d3544', 4, 6),
+    buildFacade(202, '#3d4759', 5, 5),
+    buildFacade(303, '#333d4e', 6, 4),
   ];
   const signs: Record<string, THREE.CanvasTexture> = {
     transit: buildSign('MERIDIAN TRANSIT', 'BOULEVARD LINE · 01', '#22d3ee'),
@@ -313,6 +334,7 @@ export function createWorldTextures(): WorldTextureBundle {
     coffee: buildSign('VEKTOR COFFEE', 'HARBOR PROMENADE', '#f59e0b'),
     rail: buildSign('HARBOR RAIL', 'TRAJECTORY PIER · WEST', '#22d3ee'),
   };
+  const lampPool = buildLampPool();
 
   const dispose = () => {
     for (const p of [asphalt, travertine, concrete]) {
@@ -326,7 +348,8 @@ export function createWorldTextures(): WorldTextureBundle {
       f.roughnessMap.dispose();
     }
     Object.values(signs).forEach((t) => t.dispose());
+    lampPool.dispose();
   };
 
-  return { asphalt, travertine, concrete, facades, signs, dispose };
+  return { asphalt, travertine, concrete, facades, signs, lampPool, dispose };
 }

@@ -133,7 +133,7 @@ export default function MeridianBayClient() {
         gl={{
           antialias: true,
           toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: 1.08,
+          toneMappingExposure: 1.2,
         }}
       >
         <MeridianBayScene />
@@ -163,8 +163,9 @@ export default function MeridianBayClient() {
       {pendulumPredictOpen && (
         <div className="fixed inset-x-0 top-[22vh] flex justify-center z-40 px-4">
           <div className="w-full max-w-[440px] rounded-xl bg-[#0E1117]/96 border border-white/[0.14] p-4 space-y-3 backdrop-blur-md">
-            <div className="text-[11px] font-mono uppercase tracking-[0.06em] text-[#22D3EE]">
-              0.2× Slow Motion · Butterfly Effect ({pendulumOffsetDeg}°)
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono uppercase tracking-[0.06em] text-[#22D3EE]">
+              <span>0.2× Slow Motion · Butterfly Effect ({pendulumOffsetDeg}°)</span>
+              <span className="tabular-nums text-[#F59E0B]">Δθ {hud.pendulumDeltaDeg.toFixed(1)}°</span>
             </div>
             <p className="text-[12.5px] leading-[1.5] text-[#F1F5F9]">
               Predict what happens to the two steel pendulums over the next 10 seconds:

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
+import { Environment, Lightformer } from '@react-three/drei';
 import * as THREE from 'three';
 import { createOceanMaterial, createSkyMaterial } from '@/world/shaders';
 import { createWorldTextures } from '@/world/textures';
@@ -56,6 +57,8 @@ export default function MeridianBayScene() {
   const fountainDrops = useRef<FountainDrop[]>(createInitialFountain());
   const sunLightRef = useRef<THREE.DirectionalLight>(null);
   const hemiLightRef = useRef<THREE.HemisphereLight>(null);
+  const ambientLightRef = useRef<THREE.AmbientLight>(null);
+  const rimLightRef = useRef<THREE.DirectionalLight>(null);
   const facadeMatsRef = useRef<(THREE.MeshStandardMaterial | null)[]>([]);
   const dummy = useMemo(() => new THREE.Object3D(), []);
 
@@ -125,11 +128,18 @@ export default function MeridianBayScene() {
     const isBlackout = sunState === 'blackout';
     skyMat.uniforms.uStarFade!.value = isBlackout ? 1.0 : 0.35;
     if (sunLightRef.current) {
-      sunLightRef.current.intensity = isBlackout ? 0.04 : 2.4;
+      sunLightRef.current.intensity = isBlackout ? 0.04 : 2.5;
     }
     if (hemiLightRef.current) {
-      hemiLightRef.current.intensity = isBlackout ? 0.16 : 0.72;
+      hemiLightRef.current.intensity = isBlackout ? 0.35 : 1.35;
     }
+    if (ambientLightRef.current) {
+      ambientLightRef.current.intensity = isBlackout ? 0.12 : 0.3;
+    }
+    if (rimLightRef.current) {
+      rimLightRef.current.intensity = isBlackout ? 0.14 : 0.45;
+    }
+    state.scene.environmentIntensity = isBlackout ? 0.18 : 1.0;
     facadeMatsRef.current.forEach((mat) => {
       if (mat) mat.emissiveIntensity = isBlackout ? 1.65 : 0.85;
     });
@@ -186,14 +196,50 @@ export default function MeridianBayScene() {
 
   return (
     <group>
+      {/* Zero-download Procedural IBL (bakes once on mount) */}
+      <Environment resolution={64} frames={1}>
+        <Lightformer
+          form="rect"
+          color="#64748b"
+          intensity={1.4}
+          position={[0, 12, 0]}
+          rotation={[Math.PI / 2, 0, 0]}
+          scale={[28, 28, 1]}
+        />
+        <Lightformer
+          form="circle"
+          color="#f59e0b"
+          intensity={1.8}
+          position={[-18, 6, -16]}
+          rotation={[0, Math.PI / 4, 0]}
+          scale={[16, 16, 1]}
+        />
+        <Lightformer
+          form="rect"
+          color="#475569"
+          intensity={0.8}
+          position={[18, 4, 16]}
+          rotation={[0, (-3 * Math.PI) / 4, 0]}
+          scale={[20, 12, 1]}
+        />
+      </Environment>
+
       {/* Atmosphere & Dusk Lighting */}
       <fogExp2 attach="fog" args={['#202836', 0.0052]} />
-      <hemisphereLight ref={hemiLightRef} args={['#7b8fa8', '#241e1a', 0.72]} />
+      <ambientLight ref={ambientLightRef} args={['#8ba3be', 0.3]} />
+      <hemisphereLight ref={hemiLightRef} args={['#8ba5cc', '#3b3540', 1.35]} />
+      <directionalLight
+        ref={rimLightRef}
+        castShadow={false}
+        position={[62, 26, 58]}
+        intensity={0.45}
+        color="#93b4e0"
+      />
       <directionalLight
         ref={sunLightRef}
         castShadow
         position={[-68, 36, -62]}
-        intensity={2.4}
+        intensity={2.5}
         color="#f6ad6d"
         shadow-mapSize={[1024, 1024]}
         shadow-camera-left={-68}
@@ -374,8 +420,8 @@ export default function MeridianBayScene() {
       })}
 
       {/* Diegetic Swiss Signage on Facades */}
-      <mesh position={[15.85, 6.2, -17]} rotation={[0, -Math.PI / 2, 0]}>
-        <planeGeometry args={[10, 2.5]} />
+      <mesh position={[15.55, 6.2, -17]} rotation={[0, -Math.PI / 2, 0]}>
+        <planeGeometry args={[9.6, 2.4]} />
         <meshBasicMaterial map={textures.signs.solaris} />
       </mesh>
       <mesh position={[17.85, 5.2, 21]} rotation={[0, -Math.PI / 2, 0]}>
@@ -397,8 +443,13 @@ export default function MeridianBayScene() {
         <meshBasicMaterial color="#fde68a" />
       </instancedMesh>
       <instancedMesh ref={lampPoolRef} args={[undefined, undefined, LAMP_POSITIONS.length]}>
-        <circleGeometry args={[3.4, 16]} />
-        <meshBasicMaterial color="#f59e0b" transparent opacity={0.11} depthWrite={false} />
+        <planeGeometry args={[7.2, 7.2]} />
+        <meshBasicMaterial
+          map={textures.lampPool}
+          transparent
+          opacity={0.48}
+          depthWrite={false}
+        />
       </instancedMesh>
 
       {/* Instanced Stylized Coastal Trees */}
@@ -408,7 +459,7 @@ export default function MeridianBayScene() {
       </instancedMesh>
       <instancedMesh ref={treeCrownRef} args={[undefined, undefined, TREE_POSITIONS.length]} castShadow>
         <icosahedronGeometry args={[2.1, 1]} />
-        <meshStandardMaterial color="#253b34" roughness={0.85} />
+        <meshStandardMaterial color="#274238" roughness={0.85} />
       </instancedMesh>
 
       {/* Instanced Seawall Bollards */}
