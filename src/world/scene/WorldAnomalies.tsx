@@ -162,6 +162,38 @@ export default function WorldAnomalies() {
   }, [billboardCanvas]);
   const billboardTimer = useRef(0);
 
+  // Compact always-visible live Δθ sprite readout below the double pendulum pivot (throttled ~8 Hz)
+  const dpLabelCanvas = useMemo(() => {
+    const c = document.createElement('canvas');
+    c.width = 256;
+    c.height = 64;
+    return c;
+  }, []);
+  const dpLabelTex = useMemo(() => {
+    const tex = new THREE.CanvasTexture(dpLabelCanvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }, [dpLabelCanvas]);
+  const dpLabelTimer = useRef(0);
+
+  const drawPendulumLabel = (deltaDeg: number) => {
+    const ctx = dpLabelCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 256, 64);
+    const accent = deltaDeg > 45 ? '#f43f5e' : '#f59e0b';
+    ctx.fillStyle = 'rgba(8,9,12,0.82)';
+    ctx.fillRect(18, 10, 220, 44);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(18, 10, 220, 44);
+    ctx.fillStyle = accent;
+    ctx.font = '700 24px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`Δθ = ${deltaDeg.toFixed(1)}°`, 128, 33);
+    dpLabelTex.needsUpdate = true;
+  };
+
   // Draw live exponential vs linear compounding chart onto facade canvas
   const drawBillboard = (t: number) => {
     const ctx = billboardCanvas.getContext('2d');
@@ -275,8 +307,9 @@ export default function WorldAnomalies() {
       dpGeoA.dispose();
       dpGeoB.dispose();
       billboardTex.dispose();
+      dpLabelTex.dispose();
     };
-  }, [dpGeoA, dpGeoB, billboardTex]);
+  }, [dpGeoA, dpGeoB, billboardTex, dpLabelTex]);
 
   useFrame((state, rawDelta) => {
     const dtFrame = Math.min(rawDelta, 0.05);
@@ -345,6 +378,11 @@ export default function WorldAnomalies() {
     const dTh1 = Math.abs(dpStateA.current.th1 - dpStateB.current.th1);
     const dTh2 = Math.abs(dpStateA.current.th2 - dpStateB.current.th2);
     livePendulumDeltaDeg.value = ((dTh1 + dTh2) * 180) / Math.PI;
+    dpLabelTimer.current += dtFrame;
+    if (dpLabelTimer.current >= 0.125) {
+      dpLabelTimer.current = 0;
+      drawPendulumLabel(livePendulumDeltaDeg.value);
+    }
 
     // --- 2. Free-Fall Crane Gantry (Anvil vs Hollow Sphere) ---
     const gs = gantryState.current;
@@ -521,6 +559,10 @@ export default function WorldAnomalies() {
 
         <primitive object={dpLineA} />
         <primitive object={dpLineB} />
+        {/* Always-visible compact Δθ readout below pivot */}
+        <sprite position={[PENDULUM_POS.x, PENDULUM_POS.y + 7.2, PENDULUM_POS.z]} scale={[4.0, 1.0, 1]}>
+          <spriteMaterial map={dpLabelTex} transparent depthWrite={false} />
+        </sprite>
       </group>
 
       {/* 2. Free-Fall Crane Gantry */}

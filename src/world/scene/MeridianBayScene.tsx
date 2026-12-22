@@ -7,11 +7,14 @@ import * as THREE from 'three';
 import { createOceanMaterial, createSkyMaterial } from '@/world/shaders';
 import { createWorldTextures } from '@/world/textures';
 import {
+  BRAKE_ZONE_START_Z,
+  calcBrakingDistances,
   createInitialFountain,
   getActiveGravityMultiplier,
   type FountainDrop,
 } from '@/world/physics';
 import { useWorldStore } from '@/world/store';
+import type { BrakingParams } from '@/schema/ruleSchema';
 
 const LAMP_POSITIONS: [number, number][] = [];
 for (let z = -54; z <= 54; z += 18) {
@@ -60,7 +63,61 @@ export default function MeridianBayScene() {
   const ambientLightRef = useRef<THREE.AmbientLight>(null);
   const rimLightRef = useRef<THREE.DirectionalLight>(null);
   const facadeMatsRef = useRef<(THREE.MeshStandardMaterial | null)[]>([]);
+  const blackoutRef = useRef(0);
   const dummy = useMemo(() => new THREE.Object3D(), []);
+
+  // Ground-painted Harbor Blvd braking zone decal (<canvas> texture, zero z-fighting at y=0.02)
+  const brakeDecalCanvas = useMemo(() => {
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 1024;
+    return c;
+  }, []);
+  const brakeDecalTex = useMemo(() => {
+    const tex = new THREE.CanvasTexture(brakeDecalCanvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    return tex;
+  }, [brakeDecalCanvas]);
+  const lastBrakeMuRef = useRef(-1);
+
+  const drawBrakeDecal = (mu: number) => {
+    const ctx = brakeDecalCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 512, 1024);
+
+    // Strip represents z = 28 (top, y=40) down to z = -22 (bottom, y=984) => 50 m world range
+    const mToPx = (m: number) => 40 + (m / 50) * 944;
+
+    const d50 = calcBrakingDistances(50 / 3.6, 0, mu, 2);
+    const d100Lin = calcBrakingDistances(100 / 3.6, 0, mu, 1);
+    const d100Real = calcBrakingDistances(100 / 3.6, 0, mu, 2);
+
+    const drawTick = (distM: number, label: string, color: string, dashed = false) => {
+      const py = mToPx(distM);
+      if (py < 24 || py > 1004) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 8;
+      if (dashed) ctx.setLineDash([22, 16]);
+      ctx.beginPath();
+      ctx.moveTo(28, py);
+      ctx.lineTo(484, py);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = color;
+      ctx.font = '700 28px monospace';
+      ctx.fillText(label, 38, Math.max(30, py - 14));
+      ctx.restore();
+    };
+
+    drawTick(0, 'BRAKE START', 'rgba(241,245,249,0.85)');
+    drawTick(Math.min(48, d50.realBrakeDist * 0.68), `1× · 50 km/h (${d50.realBrakeDist.toFixed(1)}m)`, 'rgba(34,211,238,0.75)', true);
+    drawTick(Math.min(48, d100Lin.wrongBrakeDist * 0.68), `2× LINEAR (${d100Lin.wrongBrakeDist.toFixed(1)}m)`, 'rgba(245,158,11,0.88)', true);
+    drawTick(Math.min(48, d100Real.realBrakeDist * 0.68), `4× REAL · 100 km/h (${d100Real.realBrakeDist.toFixed(1)}m)`, 'rgba(34,211,238,0.92)');
+
+    brakeDecalTex.needsUpdate = true;
+  };
 
   // Populate static InstancedMeshes once
   useEffect(() => {
@@ -109,12 +166,17 @@ export default function MeridianBayScene() {
     });
     if (bollardRef.current) bollardRef.current.instanceMatrix.needsUpdate = true;
 
+    drawBrakeDecal(0.72);
+    lastBrakeMuRef.current = 0.72;
+
     return () => {
       textures.dispose();
       skyMat.dispose();
       oceanMat.dispose();
+      brakeDecalTex.dispose();
     };
-  }, [dummy, textures, skyMat, oceanMat]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dummy, textures, skyMat, oceanMat, brakeDecalTex]);
 
   useFrame((state, rawDelta) => {
     const dt = Math.min(rawDelta, 0.05);
@@ -123,26 +185,50 @@ export default function MeridianBayScene() {
     skyMat.uniforms.uTime!.value = t;
     oceanMat.uniforms.uTime!.value = t;
 
-    // Live "The Sun Vanishes" blackout lighting & starfield response
-    const sunState = useWorldStore.getState().sunState;
+    // Live "The Sun Vanishes" blackout: stay at 0.0 during entire 12s countdown, then snap/ease to 1.0 in ~0.35s
+    const storeState = useWorldStore.getState();
+    const sunState = storeState.sunState;
     const isBlackout = sunState === 'blackout';
-    skyMat.uniforms.uStarFade!.value = isBlackout ? 1.0 : 0.35;
+    const targetBlackout = isBlackout ? 1.0 : 0.0;
+    const rate = isBlackout ? dt / 0.35 : dt / 0.45;
+    if (blackoutRef.current < targetBlackout) {
+      blackoutRef.current = Math.min(1.0, blackoutRef.current + rate);
+    } else if (blackoutRef.current > targetBlackout) {
+      blackoutRef.current = Math.max(0.0, blackoutRef.current - rate);
+    }
+    const b = blackoutRef.current;
+
+    skyMat.uniforms.uBlackout!.value = b;
+    oceanMat.uniforms.uBlackout!.value = b;
+    skyMat.uniforms.uStarFade!.value = THREE.MathUtils.lerp(0.35, 1.0, b);
+
     if (sunLightRef.current) {
-      sunLightRef.current.intensity = isBlackout ? 0.04 : 2.5;
+      sunLightRef.current.intensity = THREE.MathUtils.lerp(2.5, 0.04, b);
     }
     if (hemiLightRef.current) {
-      hemiLightRef.current.intensity = isBlackout ? 0.35 : 1.35;
+      hemiLightRef.current.intensity = THREE.MathUtils.lerp(1.35, 0.35, b);
     }
     if (ambientLightRef.current) {
-      ambientLightRef.current.intensity = isBlackout ? 0.12 : 0.3;
+      ambientLightRef.current.intensity = THREE.MathUtils.lerp(0.3, 0.12, b);
     }
     if (rimLightRef.current) {
-      rimLightRef.current.intensity = isBlackout ? 0.14 : 0.45;
+      rimLightRef.current.intensity = THREE.MathUtils.lerp(0.45, 0.14, b);
     }
-    state.scene.environmentIntensity = isBlackout ? 0.18 : 1.0;
+    state.scene.environmentIntensity = THREE.MathUtils.lerp(1.0, 0.18, b);
+
     facadeMatsRef.current.forEach((mat) => {
-      if (mat) mat.emissiveIntensity = isBlackout ? 1.65 : 0.85;
+      if (mat) mat.emissiveIntensity = THREE.MathUtils.lerp(0.85, 1.65, b);
     });
+
+    // Update ground braking decals only when frictionMu changes
+    const mu =
+      storeState.rule.scenarioId === 'braking'
+        ? (storeState.rule.params as BrakingParams).frictionMu
+        : 0.72;
+    if (Math.abs(mu - lastBrakeMuRef.current) > 0.005) {
+      lastBrakeMuRef.current = mu;
+      drawBrakeDecal(mu);
+    }
 
     // Flocking gulls over the bay
     if (gullRef.current) {
@@ -163,8 +249,7 @@ export default function MeridianBayScene() {
 
     // Animated Plaza Fountain droplets obeying live gravityMultiplier!
     if (fountainRef.current) {
-      const rule = useWorldStore.getState().rule;
-      const gMult = getActiveGravityMultiplier(rule);
+      const gMult = getActiveGravityMultiplier(storeState.rule);
       const effG = 9.81 * gMult;
       const drops = fountainDrops.current;
       for (let i = 0; i < drops.length; i++) {
@@ -175,7 +260,7 @@ export default function MeridianBayScene() {
         d.y += d.vy * dt;
         d.z += d.vz * dt;
         if (d.life > 1.35 || d.y < 0.45 || d.y > 16) {
-          const ang = ((i * 2.399 + t) % (Math.PI * 2));
+          const ang = (i * 2.399 + t) % (Math.PI * 2);
           d.x = 4 + Math.cos(ang) * 0.35;
           d.y = 1.4;
           d.z = Math.sin(ang) * 0.35;
@@ -257,20 +342,12 @@ export default function MeridianBayScene() {
       </mesh>
 
       {/* Animated Coastal Ocean */}
-      <mesh
-        material={oceanMat}
-        rotation={[-Math.PI / 2, 0, 0]}
-        position={[-95, -0.95, 0]}
-      >
+      <mesh material={oceanMat} rotation={[-Math.PI / 2, 0, 0]} position={[-95, -0.95, 0]}>
         <planeGeometry args={[220, 260, 48, 48]} />
       </mesh>
 
       {/* Headland Ground Base (Concrete/Travertine urban terrace) */}
-      <mesh
-        receiveShadow
-        rotation={[-Math.PI / 2, 0, 0]}
-        position={[24, -0.02, 0]}
-      >
+      <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[24, -0.02, 0]}>
         <planeGeometry args={[110, 180]} />
         <meshStandardMaterial
           map={textures.concrete.map}
@@ -285,11 +362,7 @@ export default function MeridianBayScene() {
       {/* West Seawall Edge */}
       <mesh receiveShadow castShadow position={[-30, -0.35, 0]}>
         <boxGeometry args={[2.2, 2.2, 168]} />
-        <meshStandardMaterial
-          map={textures.concrete.map}
-          roughness={0.9}
-          color="#3a414c"
-        />
+        <meshStandardMaterial map={textures.concrete.map} roughness={0.9} color="#3a414c" />
       </mesh>
 
       {/* Harbor Boulevard Asphalt Straightaway */}
@@ -303,6 +376,12 @@ export default function MeridianBayScene() {
           roughness={0.78}
           metalness={0.14}
         />
+      </mesh>
+
+      {/* Ground-Painted Braking Zone Decals (y = 0.02, depthWrite: false) */}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.02, BRAKE_ZONE_START_Z - 25]}>
+        <planeGeometry args={[12.5, 50]} />
+        <meshBasicMaterial map={brakeDecalTex} transparent opacity={0.92} depthWrite={false} />
       </mesh>
 
       {/* Central Clocktower Plaza (Travertine hub + recessed cyan/amber conduits) */}
@@ -342,11 +421,7 @@ export default function MeridianBayScene() {
       {/* West Seawall Pier & Trajectory Cannon Rail */}
       <mesh receiveShadow castShadow position={[-46, 0.35, -2]}>
         <boxGeometry args={[34, 0.65, 11.5]} />
-        <meshStandardMaterial
-          map={textures.concrete.map}
-          roughness={0.86}
-          color="#3b3630"
-        />
+        <meshStandardMaterial map={textures.concrete.map} roughness={0.86} color="#3b3630" />
       </mesh>
       {/* Pier Cannon Emitter Base */}
       <group position={[-30, 0.65, -2]}>
@@ -383,7 +458,6 @@ export default function MeridianBayScene() {
           <sphereGeometry args={[7.1, 24, 16, 0, Math.PI * 2, 0, Math.PI / 2]} />
           <meshStandardMaterial color="#424b59" roughness={0.5} metalness={0.25} />
         </mesh>
-        {/* Subtle Observatory rim ring */}
         <mesh position={[0, 7.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
           <ringGeometry args={[7.12, 7.38, 36]} />
           <meshBasicMaterial color="#22d3ee" side={THREE.DoubleSide} />
@@ -444,12 +518,7 @@ export default function MeridianBayScene() {
       </instancedMesh>
       <instancedMesh ref={lampPoolRef} args={[undefined, undefined, LAMP_POSITIONS.length]}>
         <planeGeometry args={[7.2, 7.2]} />
-        <meshBasicMaterial
-          map={textures.lampPool}
-          transparent
-          opacity={0.48}
-          depthWrite={false}
-        />
+        <meshBasicMaterial map={textures.lampPool} transparent opacity={0.48} depthWrite={false} />
       </instancedMesh>
 
       {/* Instanced Stylized Coastal Trees */}

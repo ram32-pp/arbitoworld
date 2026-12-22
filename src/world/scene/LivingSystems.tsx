@@ -4,6 +4,9 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import {
+  BRAKE_ZONE_START_Z,
+  calcBrakingDistances,
+  clampCameraAgainstBuildings,
   createInitialPedestrians,
   createInitialProps,
   createInitialTraffic,
@@ -11,9 +14,11 @@ import {
   FIXED_DT,
   getActiveGravityMultiplier,
   getGroundHeight,
+  GRAVITY_G,
   MAX_DT,
   PARKED_CAR_SPAWN,
   PIER_ORIGIN,
+  pierToWorld,
   PLAYER_SPAWN,
   resolveWorldCollision,
   sampleTrafficSpline,
@@ -25,7 +30,7 @@ import {
 } from '@/world/physics';
 import { useWorldStore, type StationId } from '@/world/store';
 import { worldAudio } from '@/world/audio';
-import { getWrongRuleColor } from '@/schema/ruleSchema';
+import { getWrongRuleColor, type BrakingParams, type InertiaParams } from '@/schema/ruleSchema';
 import { livePendulumDeltaDeg, OBSERVATORY_POS } from './WorldAnomalies';
 
 interface InputState {
@@ -36,6 +41,36 @@ interface InputState {
   sprint: boolean;
   jump: boolean;
   camDrag: boolean;
+}
+
+interface BrakeParticle {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+}
+
+const BRAKE_DUST_COUNT = 28;
+const BRAKE_VISUAL_SCALE = 0.68;
+
+function drawArcLabel(canvas: HTMLCanvasElement, text: string, color: string): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = 'rgba(8,9,12,0.84)';
+  ctx.fillRect(6, 8, canvas.width - 12, canvas.height - 16);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(6, 8, canvas.width - 12, canvas.height - 16);
+  ctx.fillStyle = color;
+  ctx.font = '700 22px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
 }
 
 export default function LivingSystems() {
@@ -52,18 +87,42 @@ export default function LivingSystems() {
 
   const cruiserGroupRef = useRef<THREE.Group>(null);
   const cruiserBrakeMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const cruiserBeamMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const flWheelRef = useRef<THREE.Mesh>(null);
   const frWheelRef = useRef<THREE.Mesh>(null);
 
   const trafficRefs = useRef<(THREE.Group | null)[]>([]);
   const trafficHeadlightMatsRef = useRef<(THREE.MeshBasicMaterial | null)[]>([]);
+  const trafficBeamMatsRef = useRef<(THREE.MeshBasicMaterial | null)[]>([]);
   const pedRefs = useRef<(THREE.Group | null)[]>([]);
   const pedPhoneRefs = useRef<(THREE.Mesh | null)[]>([]);
   const propRefs = useRef<(THREE.Mesh | null)[]>([]);
+
+  const brakingBarrierGroupRef = useRef<THREE.Group>(null);
   const brakingBarrierMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const realityCaliperGroupRef = useRef<THREE.Group>(null);
+
+  const dustRef = useRef<THREE.InstancedMesh>(null);
+  const dustPool = useRef<BrakeParticle[]>(
+    Array.from({ length: BRAKE_DUST_COUNT }, () => ({
+      x: 0,
+      y: -10,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      life: 0,
+      maxLife: 0.6,
+    }))
+  );
+  const dustCursor = useRef(0);
+  const dustDummy = useMemo(() => new THREE.Object3D(), []);
 
   const realBallRef = useRef<THREE.Mesh>(null);
   const wrongBallRef = useRef<THREE.Mesh>(null);
+  const realSpriteRef = useRef<THREE.Sprite>(null);
+  const wrongSpriteRef = useRef<THREE.Sprite>(null);
+
   const realTrailGeo = useMemo(() => new THREE.BufferGeometry(), []);
   const wrongTrailGeo = useMemo(() => new THREE.BufferGeometry(), []);
   const realTrailLine = useMemo(
@@ -83,7 +142,48 @@ export default function LivingSystems() {
     [wrongTrailGeo]
   );
 
-  // Simulation mutable state (zero React setState inside useFrame!)
+  // Reality Lens cyan ghost coast line ahead of Cruiser
+  const coastGhostGeo = useMemo(() => new THREE.BufferGeometry(), []);
+  const coastGhostBuf = useMemo(() => new Float32Array(2 * 3), []);
+  const coastGhostAttr = useMemo(() => {
+    const attr = new THREE.BufferAttribute(coastGhostBuf, 3);
+    coastGhostGeo.setAttribute('position', attr);
+    return attr;
+  }, [coastGhostBuf, coastGhostGeo]);
+  const coastGhostLine = useMemo(
+    () =>
+      new THREE.Line(
+        coastGhostGeo,
+        new THREE.LineBasicMaterial({ color: '#22d3ee', transparent: true, opacity: 0.9 })
+      ),
+    [coastGhostGeo]
+  );
+
+  // Pier Cannon Apex Sprite Labels (canvas redrawn throttled at ~5 Hz)
+  const realLabelCanvas = useMemo(() => {
+    const c = document.createElement('canvas');
+    c.width = 280;
+    c.height = 58;
+    return c;
+  }, []);
+  const wrongLabelCanvas = useMemo(() => {
+    const c = document.createElement('canvas');
+    c.width = 280;
+    c.height = 58;
+    return c;
+  }, []);
+  const realLabelTex = useMemo(() => {
+    const t = new THREE.CanvasTexture(realLabelCanvas);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }, [realLabelCanvas]);
+  const wrongLabelTex = useMemo(() => {
+    const t = new THREE.CanvasTexture(wrongLabelCanvas);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }, [wrongLabelCanvas]);
+  const arcLabelTimer = useRef(0);
+
   const inputRef = useRef<InputState>({
     forward: false,
     backward: false,
@@ -118,6 +218,7 @@ export default function LivingSystems() {
     steer: 0,
     pitch: 0,
     braking: false,
+    overshootReported: false,
   });
 
   const trafficRef = useRef<TrafficCar[]>(createInitialTraffic());
@@ -153,6 +254,7 @@ export default function LivingSystems() {
   useEffect(() => {
     const fresh = createPierProjectiles(useWorldStore.getState().rule);
     projRef.current = { r: fresh.reality, w: fresh.wrong, t: 0 };
+    car.current.overshootReported = false;
     propsRef.current.forEach((pr) => {
       pr.x = pr.homeX;
       pr.z = pr.homeZ;
@@ -163,13 +265,15 @@ export default function LivingSystems() {
     });
   }, [anomalyEpoch]);
 
-  // Keyboard & mouse camera orbit listeners (ignoring inputs/textareas!)
+  // Keyboard, mouse drag-orbit & optional Pointer Lock (L) listeners
   useEffect(() => {
     const isTyping = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
       const tag = el?.tagName?.toLowerCase();
       return tag === 'input' || tag === 'textarea' || tag === 'select';
     };
+
+    const dom = gl.domElement;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTyping(e.target)) return;
@@ -192,7 +296,7 @@ export default function LivingSystems() {
           p.z = c.z + Math.sin(c.yaw) * 2.1;
           p.y = getGroundHeight(p.x, p.z);
           useWorldStore.getState().showToast('Exited Cruiser');
-        } else if (Math.hypot(p.x - c.x, p.z - c.z) < 4.5) {
+        } else if (Math.hypot(p.x - c.x, p.z - c.z) < 4.8) {
           p.inCar = true;
           useWorldStore.getState().showToast('Driving Coastal Cruiser — [Space] Handbrake');
         }
@@ -217,6 +321,17 @@ export default function LivingSystems() {
       if (code === 'KeyV' && !e.repeat) {
         useWorldStore.getState().setRealityLensActive(true);
         worldAudio.playRealityLensSweep();
+      }
+      if (code === 'KeyL' && !e.repeat) {
+        try {
+          if (document.pointerLockElement === dom) {
+            document.exitPointerLock();
+          } else {
+            dom.requestPointerLock();
+          }
+        } catch {
+          // Safely ignore environments blocking pointer lock
+        }
       }
       if (code === 'KeyE') {
         const st = useWorldStore.getState();
@@ -256,22 +371,28 @@ export default function LivingSystems() {
       inputRef.current.camDrag = false;
     };
     const onMouseMove = (e: MouseEvent) => {
-      if (!inputRef.current.camDrag) return;
-      player.current.camYaw -= e.movementX * 0.0045;
+      const locked = document.pointerLockElement === dom;
+      if (!inputRef.current.camDrag && !locked) return;
+      player.current.camYaw -= e.movementX * 0.0042;
       player.current.camPitch = Math.max(
         0.08,
-        Math.min(0.75, player.current.camPitch + e.movementY * 0.0035)
+        Math.min(0.75, player.current.camPitch + e.movementY * 0.0034)
       );
+    };
+    const onPointerLockChange = () => {
+      if (document.pointerLockElement === dom) {
+        useWorldStore.getState().showToast('Pointer Lock ON — press Esc or L to release');
+      }
     };
     const onContext = (e: MouseEvent) => e.preventDefault();
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
-    const dom = gl.domElement;
     dom.addEventListener('mousedown', onMouseDown);
     window.addEventListener('mouseup', onMouseUp);
     window.addEventListener('mousemove', onMouseMove);
     dom.addEventListener('contextmenu', onContext);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
 
     return () => {
       window.removeEventListener('keydown', onKeyDown);
@@ -280,10 +401,14 @@ export default function LivingSystems() {
       window.removeEventListener('mouseup', onMouseUp);
       window.removeEventListener('mousemove', onMouseMove);
       dom.removeEventListener('contextmenu', onContext);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
       realTrailGeo.dispose();
       wrongTrailGeo.dispose();
+      coastGhostGeo.dispose();
+      realLabelTex.dispose();
+      wrongLabelTex.dispose();
     };
-  }, [gl.domElement, realTrailGeo, wrongTrailGeo]);
+  }, [gl.domElement, realTrailGeo, wrongTrailGeo, coastGhostGeo, realLabelTex, wrongLabelTex]);
 
   useFrame((state, rawDelta) => {
     const dtFrame = Math.min(rawDelta, MAX_DT);
@@ -319,11 +444,34 @@ export default function LivingSystems() {
     } else if (storeState.sunState === 'day') {
       sunTimerRef.current = 12;
     }
+
     const gMult = getActiveGravityMultiplier(currentRule);
-    const effGravity = Math.max(-6, Math.min(35, 9.81 * gMult));
-    const isInertiaWrong = currentRule.scenarioId === 'inertia';
-    const isBrakingWrong = currentRule.scenarioId === 'braking';
+    const effGravity = Math.max(-6, Math.min(35, GRAVITY_G * gMult));
+    const isInertia = currentRule.scenarioId === 'inertia';
+    const isBraking = currentRule.scenarioId === 'braking';
     const isCustomAnomaly = currentRule.source !== 'preset';
+
+    const brakeParams: BrakingParams = isBraking
+      ? (currentRule.params as BrakingParams)
+      : { speedKmh: 100, frictionMu: 0.72, reactionTime: 0.8, speedExponent: 1.0, compareDoubleSpeed: false };
+
+    const inertiaParams: InertiaParams = isInertia
+      ? (currentRule.params as InertiaParams)
+      : { appliedForce: 120, mass: 10, frictionMu: 0.03, pulseDuration: 1.6, velocityDecay: 4.5, wrongMode: 'force-equals-mv' };
+
+    const refBrakeSpeedMs = Math.max(8, brakeParams.speedKmh / 3.6);
+    const brakeDist = calcBrakingDistances(
+      refBrakeSpeedMs,
+      brakeParams.reactionTime,
+      brakeParams.frictionMu,
+      brakeParams.speedExponent
+    );
+    const barrierZ = BRAKE_ZONE_START_Z - Math.min(48, brakeDist.wrongTotalDist * BRAKE_VISUAL_SCALE);
+    const realityCaliperZ = BRAKE_ZONE_START_Z - Math.min(48, brakeDist.realTotalDist * BRAKE_VISUAL_SCALE);
+
+    // Deterministic repeating push/coast cycle for inertia traffic demo (3.5s push -> 2.5s coast)
+    const cyclePhase = state.clock.elapsedTime % 6.0;
+    const trafficPushing = cyclePhase < 3.5;
 
     // Fixed-timestep physics loop (1/120 s)
     while (accumRef.current >= FIXED_DT) {
@@ -337,24 +485,40 @@ export default function LivingSystems() {
       if (p.inCar) {
         const throttle = (inp.forward ? 1 : 0) - (inp.backward ? 1 : 0);
         const steerIn = (inp.left ? 1 : 0) - (inp.right ? 1 : 0);
-        const maxSpd = inp.sprint ? 26 : 19;
+        const fOverM = inertiaParams.appliedForce / Math.max(1, inertiaParams.mass);
+        const maxSpd = isInertia && inertiaParams.wrongMode === 'force-equals-mv'
+          ? Math.max(10, Math.min(28, fOverM * 1.45))
+          : inp.sprint
+            ? 28
+            : 21;
 
         c.steer += (steerIn * 0.45 - c.steer) * Math.min(1, dt * 10);
         c.braking = inp.jump || (throttle < 0 && c.speed > 0.5);
 
-        if (isInertiaWrong && throttle === 0) {
-          // Under F = mv misconception, car stops abruptly off-throttle!
-          c.speed *= Math.max(0, 1 - dt * 12);
+        if (isInertia && throttle === 0) {
+          if (inertiaParams.wrongMode === 'instant-stop') {
+            c.speed = 0;
+          } else if (inertiaParams.wrongMode === 'force-equals-mv') {
+            c.speed *= Math.exp(-18 * dt);
+          } else {
+            c.speed *= Math.exp(-inertiaParams.velocityDecay * dt);
+          }
         } else if (throttle !== 0) {
-          c.speed += throttle * (inp.sprint ? 19 : 13.5) * dt;
+          const accel = isInertia && inertiaParams.wrongMode === 'force-equals-mv' ? fOverM * 1.8 : inp.sprint ? 19 : 13.5;
+          c.speed += throttle * accel * dt;
         } else {
-          // Coasting drag (elongated skid if braking rule active)
-          const drag = isBrakingWrong ? 0.55 : 2.2;
-          c.speed *= Math.max(0, 1 - dt * drag);
+          // Physical Coulomb coast drag (low friction in inertia mode!)
+          const mu = isInertia ? inertiaParams.frictionMu : isBraking ? brakeParams.frictionMu * 0.25 : 0.22;
+          const decel = mu * GRAVITY_G;
+          if (Math.abs(c.speed) <= decel * dt) c.speed = 0;
+          else c.speed -= Math.sign(c.speed) * decel * dt;
         }
 
+        // Physical braking from rule.params.frictionMu * g
         if (inp.jump) {
-          c.speed *= Math.max(0, 1 - dt * (isBrakingWrong ? 1.8 : 7.5));
+          const decel = (isBraking ? brakeParams.frictionMu : 0.78) * GRAVITY_G;
+          if (Math.abs(c.speed) <= decel * dt) c.speed = 0;
+          else c.speed -= Math.sign(c.speed) * decel * dt;
         }
 
         c.speed = Math.max(-8, Math.min(maxSpd, c.speed));
@@ -363,6 +527,7 @@ export default function LivingSystems() {
           c.yaw += c.steer * turnDir * (1.85 * Math.min(1, Math.abs(c.speed) / 6)) * dt;
         }
 
+        const prevZ = c.z;
         const nx = c.x - Math.sin(c.yaw) * c.speed * dt;
         const nz = c.z - Math.cos(c.yaw) * c.speed * dt;
         const col = resolveWorldCollision(nx, nz, 1.35);
@@ -371,6 +536,26 @@ export default function LivingSystems() {
         if (col.hit) c.speed *= 0.45;
         c.y = getGroundHeight(c.x, c.z);
         c.pitch += (throttle * -0.025 - c.pitch) * Math.min(1, dt * 8);
+
+        // Overshoot notification when braking past the amber wrong-rule barrier
+        if (
+          isBraking &&
+          prevZ > barrierZ &&
+          c.z <= barrierZ &&
+          Math.abs(c.speed) > 2 &&
+          Math.abs(c.x) < 7.5 &&
+          !c.overshootReported
+        ) {
+          c.overshootReported = true;
+          const deltaM = Math.max(0, brakeDist.realTotalDist - brakeDist.wrongTotalDist);
+          storeState.showToast(
+            `BREACHED barrier at ${Math.round(Math.abs(c.speed) * 3.6)} km/h · Real overshoot Δ +${deltaM.toFixed(1)}m`,
+            'error'
+          );
+        }
+        if (c.z > BRAKE_ZONE_START_Z + 4) {
+          c.overshootReported = false;
+        }
 
         p.x = c.x;
         p.y = c.y;
@@ -402,7 +587,7 @@ export default function LivingSystems() {
           p.yaw += diff * Math.min(1, dt * 12);
           p.walkPhase += dt * (inp.sprint ? 14 : 9);
         } else {
-          const decel = isInertiaWrong ? 22 : 12;
+          const decel = isInertia ? 22 : 12;
           p.vx *= Math.max(0, 1 - dt * decel);
           p.vz *= Math.max(0, 1 - dt * decel);
         }
@@ -429,18 +614,56 @@ export default function LivingSystems() {
         }
       }
 
-      // Autonomous traffic cars on closed boulevard spline
+      // Autonomous traffic cars with player, Cruiser, AND traffic-to-traffic yielding/queuing
       const traffic = trafficRef.current;
       for (let i = 0; i < traffic.length; i++) {
         const tc = traffic[i]!;
-        const distPlayer = Math.hypot(tc.x - p.x, tc.z - p.z);
-        const yieldStop = distPlayer < 7.5;
-        tc.braking = yieldStop || isInertiaWrong;
-        let targetS = yieldStop ? 0 : tc.baseSpeed;
-        if (isInertiaWrong && Math.sin(state.clock.elapsedTime * 0.9 + tc.id) > 0.35) {
+        const fwdX = Math.sin(tc.yaw);
+        const fwdZ = Math.cos(tc.yaw);
+        const rightX = Math.cos(tc.yaw);
+        const rightZ = -Math.sin(tc.yaw);
+
+        const isAheadInLane = (ox: number, oz: number, maxFwd: number, maxLat: number) => {
+          const dx = ox - tc.x;
+          const dz = oz - tc.z;
+          const f = dx * fwdX + dz * fwdZ;
+          const lat = Math.abs(dx * rightX + dz * rightZ);
+          return f > 0.4 && f < maxFwd && lat < maxLat;
+        };
+
+        const blockedByPlayer = !p.inCar && isAheadInLane(p.x, p.z, 9.5, 2.5);
+        const blockedByCruiser = isAheadInLane(c.x, c.z, 10.5, 2.7);
+        let blockedByCar = false;
+        for (let j = 0; j < traffic.length; j++) {
+          if (i === j) continue;
+          const other = traffic[j]!;
+          const ds = ((other.s - tc.s) % 1 + 1) % 1;
+          if (ds > 0 && ds < 0.082) {
+            blockedByCar = true;
+            break;
+          }
+        }
+
+        const mustYield = blockedByPlayer || blockedByCruiser || blockedByCar;
+        let targetS = mustYield ? 0 : tc.baseSpeed;
+        if (isInertia && !trafficPushing) {
           targetS = 0;
         }
-        tc.speed += (targetS - tc.speed) * Math.min(1, dt * (isBrakingWrong ? 0.9 : 4.5));
+        tc.braking = mustYield || (isInertia && !trafficPushing);
+
+        if (isInertia && !trafficPushing && !mustYield) {
+          if (inertiaParams.wrongMode === 'instant-stop') {
+            tc.speed = 0;
+          } else if (inertiaParams.wrongMode === 'force-equals-mv') {
+            tc.speed *= Math.exp(-16 * dt);
+          } else {
+            tc.speed *= Math.exp(-inertiaParams.velocityDecay * dt);
+          }
+        } else {
+          const brakeRate = isBraking ? Math.max(0.7, brakeParams.frictionMu * 5.2) : 5.5;
+          tc.speed += (targetS - tc.speed) * Math.min(1, dt * (targetS === 0 ? brakeRate : 4.2));
+        }
+
         tc.s = (tc.s + tc.speed * dt) % 1;
         const sp = sampleTrafficSpline(tc.s);
         tc.x = sp.x;
@@ -472,7 +695,7 @@ export default function LivingSystems() {
         }
       }
 
-      // Interactive street props (impulse from player or car)
+      // Interactive street props (impulse from player or car, honoring inertia mode)
       const props = propsRef.current;
       const actorX = p.inCar ? c.x : p.x;
       const actorZ = p.inCar ? c.z : p.z;
@@ -494,8 +717,19 @@ export default function LivingSystems() {
         pr.x += pr.vx * dt;
         pr.y += pr.vy * dt;
         pr.z += pr.vz * dt;
-        pr.vx *= Math.max(0, 1 - dt * 2.4);
-        pr.vz *= Math.max(0, 1 - dt * 2.4);
+        if (isInertia) {
+          if (inertiaParams.wrongMode === 'instant-stop') {
+            pr.vx = 0;
+            pr.vz = 0;
+          } else {
+            const k = inertiaParams.wrongMode === 'force-equals-mv' ? 14 : inertiaParams.velocityDecay;
+            pr.vx *= Math.exp(-k * dt);
+            pr.vz *= Math.exp(-k * dt);
+          }
+        } else {
+          pr.vx *= Math.max(0, 1 - dt * 2.4);
+          pr.vz *= Math.max(0, 1 - dt * 2.4);
+        }
         const pgh = getGroundHeight(pr.x, pr.z) + pr.radius;
         if (pr.y < pgh) {
           pr.y = pgh;
@@ -506,9 +740,9 @@ export default function LivingSystems() {
         }
       }
 
-      // Step West Pier Twin-Arc Projectile Cannon (auto-reloads every 6.5s)
+      // Step West Pier Twin-Arc Projectile Cannon in TRUE SI meters (auto-reloads every 7.5s)
       projRef.current.t += dt;
-      if (projRef.current.t > 6.5) {
+      if (projRef.current.t > 7.5) {
         const fresh = createPierProjectiles(currentRule);
         projRef.current = { r: fresh.reality, w: fresh.wrong, t: 0 };
       } else {
@@ -516,9 +750,49 @@ export default function LivingSystems() {
       }
     }
 
-    // Apply transforms directly to Three.js refs (zero React re-renders)
+    // Spawn & step pooled brake-dust particles when handbraking in Cruiser
     const p = player.current;
     const c = car.current;
+    const pool = dustPool.current;
+    if (p.inCar && c.braking && Math.abs(c.speed) > 2.5) {
+      const idx = dustCursor.current % BRAKE_DUST_COUNT;
+      dustCursor.current += 1;
+      const side = idx % 2 === 0 ? -0.9 : 0.9;
+      const dp = pool[idx]!;
+      dp.x = c.x + Math.cos(c.yaw) * side + Math.sin(c.yaw) * 1.4;
+      dp.y = c.y + 0.18;
+      dp.z = c.z - Math.sin(c.yaw) * side + Math.cos(c.yaw) * 1.4;
+      dp.vx = (Math.random() - 0.5) * 1.4;
+      dp.vy = 0.8 + Math.random() * 0.9;
+      dp.vz = (Math.random() - 0.5) * 1.4;
+      dp.life = 0;
+      dp.maxLife = 0.48 + Math.random() * 0.25;
+    }
+    if (dustRef.current) {
+      for (let i = 0; i < BRAKE_DUST_COUNT; i++) {
+        const dp = pool[i]!;
+        if (dp.life < dp.maxLife && dp.y > -5) {
+          dp.life += dtFrame;
+          dp.x += dp.vx * dtFrame;
+          dp.y += dp.vy * dtFrame;
+          dp.z += dp.vz * dtFrame;
+          const sc = (1 - dp.life / dp.maxLife) * 0.36;
+          dustDummy.position.set(dp.x, dp.y, dp.z);
+          dustDummy.scale.setScalar(Math.max(0.001, sc));
+        } else {
+          dustDummy.position.set(0, -20, 0);
+          dustDummy.scale.setScalar(0.001);
+        }
+        dustDummy.updateMatrix();
+        dustRef.current.setMatrixAt(i, dustDummy.matrix);
+      }
+      dustRef.current.instanceMatrix.needsUpdate = true;
+    }
+
+    // Apply transforms directly to Three.js refs (zero React re-renders)
+    const isBlackoutVisual = storeState.sunState === 'blackout';
+    const lensOn = storeState.realityLensActive;
+
     if (playerGroupRef.current) {
       playerGroupRef.current.visible = !p.inCar;
       playerGroupRef.current.position.set(p.x, p.y, p.z);
@@ -544,8 +818,38 @@ export default function LivingSystems() {
     if (cruiserBrakeMatRef.current) {
       cruiserBrakeMatRef.current.color.set(c.braking ? '#ff2a4b' : '#7a1929');
     }
+    if (cruiserBeamMatRef.current) {
+      cruiserBeamMatRef.current.opacity = isBlackoutVisual ? 0.24 : 0.06;
+    }
 
-    const isBlackoutVisual = storeState.sunState === 'blackout';
+    // Dynamic braking barrier & Reality caliper positions
+    if (brakingBarrierGroupRef.current) {
+      brakingBarrierGroupRef.current.position.set(0, 0, barrierZ);
+    }
+    if (brakingBarrierMatRef.current) {
+      brakingBarrierMatRef.current.opacity = lensOn ? 0.06 : isBraking ? 0.22 : 0.12;
+    }
+    if (realityCaliperGroupRef.current) {
+      realityCaliperGroupRef.current.visible = isBraking || lensOn;
+      realityCaliperGroupRef.current.position.set(0, 0, realityCaliperZ);
+    }
+
+    // Reality Lens cyan ghost coast indicator ahead of Cruiser
+    coastGhostLine.visible = lensOn;
+    if (lensOn) {
+      const mu = isInertia ? inertiaParams.frictionMu : isBraking ? brakeParams.frictionMu : 0.22;
+      const coastLen = Math.min(24, (c.speed * c.speed) / (2 * Math.max(0.05, mu) * GRAVITY_G) + 2.5);
+      const dirX = -Math.sin(c.yaw);
+      const dirZ = -Math.cos(c.yaw);
+      coastGhostBuf[0] = c.x;
+      coastGhostBuf[1] = c.y + 0.22;
+      coastGhostBuf[2] = c.z;
+      coastGhostBuf[3] = c.x + dirX * coastLen;
+      coastGhostBuf[4] = c.y + 0.22;
+      coastGhostBuf[5] = c.z + dirZ * coastLen;
+      coastGhostAttr.needsUpdate = true;
+    }
+
     trafficRef.current.forEach((tc, i) => {
       const g = trafficRefs.current[i];
       if (!g) return;
@@ -553,6 +857,8 @@ export default function LivingSystems() {
       g.rotation.y = tc.yaw;
       const hl = trafficHeadlightMatsRef.current[i];
       if (hl) hl.color.set(isBlackoutVisual ? '#ffffff' : '#fef08a');
+      const bm = trafficBeamMatsRef.current[i];
+      if (bm) bm.opacity = isBlackoutVisual ? 0.2 : 0.045;
     });
 
     pedsRef.current.forEach((ped, i) => {
@@ -571,17 +877,20 @@ export default function LivingSystems() {
       m.position.set(pr.x, pr.y, pr.z);
     });
 
-    // Update Twin-Arc Projectile spheres & ribbon lines
+    // Update Twin-Arc Projectile spheres, trails (mapped from true SI -> render space), and apex sprite labels
     const { r: prjR, w: prjW } = projRef.current;
-    if (realBallRef.current) realBallRef.current.position.set(prjR.x, prjR.y, prjR.z);
-    if (wrongBallRef.current) wrongBallRef.current.position.set(prjW.x, prjW.y, prjW.z);
+    const posR = pierToWorld(prjR.x, prjR.y, prjR.zOffset);
+    const posW = pierToWorld(prjW.x, prjW.y, prjW.zOffset);
+    if (realBallRef.current) realBallRef.current.position.set(posR.x, posR.y, posR.z);
+    if (wrongBallRef.current) wrongBallRef.current.position.set(posW.x, posW.y, posW.z);
 
     const lenR = Math.min(180, prjR.trail.length);
     for (let i = 0; i < lenR; i++) {
       const pt = prjR.trail[i]!;
-      trailBufR[i * 3] = pt.x;
-      trailBufR[i * 3 + 1] = pt.y;
-      trailBufR[i * 3 + 2] = pt.z;
+      const wp = pierToWorld(pt.x, pt.y, prjR.zOffset);
+      trailBufR[i * 3] = wp.x;
+      trailBufR[i * 3 + 1] = wp.y;
+      trailBufR[i * 3 + 2] = wp.z;
     }
     trailAttrR.needsUpdate = true;
     realTrailGeo.setDrawRange(0, lenR);
@@ -589,30 +898,52 @@ export default function LivingSystems() {
     const lenW = Math.min(180, prjW.trail.length);
     for (let i = 0; i < lenW; i++) {
       const pt = prjW.trail[i]!;
-      trailBufW[i * 3] = pt.x;
-      trailBufW[i * 3 + 1] = pt.y;
-      trailBufW[i * 3 + 2] = pt.z;
+      const wp = pierToWorld(pt.x, pt.y, prjW.zOffset);
+      trailBufW[i * 3] = wp.x;
+      trailBufW[i * 3 + 1] = wp.y;
+      trailBufW[i * 3 + 2] = wp.z;
     }
     trailAttrW.needsUpdate = true;
     wrongTrailGeo.setDrawRange(0, lenW);
 
-    // Reality Lens (Hold V): fade wrong-rule trails/barriers ghostly, crisp true-physics trail
-    const lensOn = storeState.realityLensActive;
+    const distDelta = Math.hypot(prjR.x - prjW.x, prjR.y - prjW.y);
+    const divPct = Math.min(100, (distDelta / 22) * 100);
+    const wrongCol = getWrongRuleColor(divPct);
+    (wrongTrailLine.material as THREE.LineBasicMaterial).color.set(wrongCol);
     (realTrailLine.material as THREE.LineBasicMaterial).opacity = lensOn ? 1.0 : 0.9;
     (wrongTrailLine.material as THREE.LineBasicMaterial).opacity = lensOn ? 0.25 : 0.95;
-    if (brakingBarrierMatRef.current) {
-      brakingBarrierMatRef.current.opacity = lensOn ? 0.06 : 0.14;
+
+    if (realSpriteRef.current) {
+      const apR = pierToWorld(prjR.apexX, Math.min(48, prjR.apexY), prjR.zOffset);
+      realSpriteRef.current.position.set(apR.x, apR.y + 2.4, apR.z);
+    }
+    if (wrongSpriteRef.current) {
+      const apW = pierToWorld(prjW.apexX, Math.min(48, prjW.apexY), prjW.zOffset);
+      wrongSpriteRef.current.position.set(apW.x, apW.y + 2.4, apW.z);
+      (wrongSpriteRef.current.material as THREE.SpriteMaterial).opacity = lensOn ? 0.28 : 0.96;
+    }
+    arcLabelTimer.current += dtFrame;
+    if (arcLabelTimer.current >= 0.2) {
+      arcLabelTimer.current = 0;
+      drawArcLabel(realLabelCanvas, `REALITY · ${prjR.apexY.toFixed(1)}m`, '#22d3ee');
+      realLabelTex.needsUpdate = true;
+      drawArcLabel(wrongLabelCanvas, `YOUR RULE · ${prjW.apexY.toFixed(1)}m`, wrongCol);
+      wrongLabelTex.needsUpdate = true;
     }
 
-    // Spring-damped follow camera
+    // Spring-damped follow camera with pure slab AABB occlusion push-in
     const targetDist = p.inCar ? 10.5 : 7.6;
     const targetHeight = p.inCar ? 3.8 : 3.2;
-    const camGoalX = p.x + Math.sin(p.camYaw) * Math.cos(p.camPitch) * targetDist;
-    const camGoalZ = p.z + Math.cos(p.camYaw) * Math.cos(p.camPitch) * targetDist;
-    const camGoalY = p.y + targetHeight + Math.sin(p.camPitch) * targetDist * 0.65;
+    const lookX = p.x;
+    const lookY = p.y + 1.55;
+    const lookZ = p.z;
+    const rawCamX = p.x + Math.sin(p.camYaw) * Math.cos(p.camPitch) * targetDist;
+    const rawCamZ = p.z + Math.cos(p.camYaw) * Math.cos(p.camPitch) * targetDist;
+    const rawCamY = p.y + targetHeight + Math.sin(p.camPitch) * targetDist * 0.65;
+    const safeCam = clampCameraAgainstBuildings(lookX, lookY, lookZ, rawCamX, rawCamY, rawCamZ, 0.45);
 
-    camera.position.lerp(new THREE.Vector3(camGoalX, camGoalY, camGoalZ), Math.min(1, dtFrame * 7));
-    camera.lookAt(p.x, p.y + 1.55, p.z);
+    camera.position.lerp(new THREE.Vector3(safeCam.x, safeCam.y, safeCam.z), Math.min(1, dtFrame * 7));
+    camera.lookAt(lookX, lookY, lookZ);
 
     // FPS measurement + throttled HUD snapshot push (<= 10 Hz)
     fpsCounter.current.frames += 1;
@@ -637,7 +968,7 @@ export default function LivingSystems() {
       const distGantry = Math.hypot(p.x - -13.5, p.z - -24);
 
       let nearStation: StationId = null;
-      let nearPrompt: string | null = !p.inCar && distCar < 4.5 ? '[F] Drive Coastal Cruiser' : null;
+      let nearPrompt: string | null = !p.inCar && distCar < 4.8 ? '[F] Drive Coastal Cruiser' : null;
       if (distPendulum < 8.5) {
         nearStation = 'pendulum';
         nearPrompt = '[E] Predict Butterfly Pendulum';
@@ -662,9 +993,6 @@ export default function LivingSystems() {
             : Math.hypot(p.x - 4, p.z) < 14
               ? 'Clocktower Plaza'
               : 'Harbor Boulevard';
-      const distDelta = Math.hypot(prjR.x - prjW.x, prjR.y - prjW.y);
-      const divPct = Math.min(100, (distDelta / 22) * 100);
-      (wrongTrailLine.material as THREE.LineBasicMaterial).color.set(getWrongRuleColor(divPct));
 
       const spdKmh = Math.round((p.inCar ? Math.abs(c.speed) : Math.hypot(p.vx, p.vz)) * 3.6);
       worldAudio.updateVehicle(p.inCar, spdKmh);
@@ -681,8 +1009,8 @@ export default function LivingSystems() {
         nearStation,
         activeZone: zone,
         divergencePct: divPct,
-        apexReality: prjR.apexY - PIER_ORIGIN.y,
-        apexWrong: prjW.apexY - PIER_ORIGIN.y,
+        apexReality: prjR.apexY,
+        apexWrong: prjW.apexY,
         rangeReality: prjR.range,
         rangeWrong: prjW.range,
         pendulumDeltaDeg: livePendulumDeltaDeg.value,
@@ -696,7 +1024,6 @@ export default function LivingSystems() {
     <group>
       {/* Articulated Third-Person Explorer */}
       <group ref={playerGroupRef} position={[PLAYER_SPAWN.x, 0, PLAYER_SPAWN.z]}>
-        {/* Grounded contact shadow disc */}
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.03, 0]}>
           <circleGeometry args={[0.45, 16]} />
           <meshBasicMaterial color="#000000" transparent opacity={0.42} depthWrite={false} />
@@ -709,7 +1036,6 @@ export default function LivingSystems() {
           <boxGeometry args={[0.18, 0.84, 0.2]} />
           <meshStandardMaterial color="#d8dde6" roughness={0.85} />
         </mesh>
-        {/* Dark slate tech-jacket */}
         <mesh castShadow position={[0, 1.15, 0]}>
           <boxGeometry args={[0.52, 0.68, 0.28]} />
           <meshStandardMaterial color="#2c3545" roughness={0.55} />
@@ -722,7 +1048,6 @@ export default function LivingSystems() {
           <boxGeometry args={[0.15, 0.6, 0.16]} />
           <meshStandardMaterial color="#2c3545" roughness={0.55} />
         </mesh>
-        {/* Head & luminous cyan/amber visor */}
         <mesh castShadow position={[0, 1.66, 0]}>
           <boxGeometry args={[0.32, 0.34, 0.32]} />
           <meshStandardMaterial color="#475569" roughness={0.45} />
@@ -733,7 +1058,7 @@ export default function LivingSystems() {
         </mesh>
       </group>
 
-      {/* Drivable Coastal Cruiser (Electric Coupe) */}
+      {/* Drivable Coastal Cruiser (Curb bay outside northbound traffic lane) */}
       <group ref={cruiserGroupRef} position={[PARKED_CAR_SPAWN.x, 0.55, PARKED_CAR_SPAWN.z]}>
         <mesh castShadow receiveShadow position={[0, 0.2, 0]}>
           <boxGeometry args={[2.0, 0.62, 4.35]} />
@@ -743,7 +1068,6 @@ export default function LivingSystems() {
           <boxGeometry args={[1.68, 0.52, 2.15]} />
           <meshStandardMaterial color="#111827" roughness={0.2} metalness={0.8} />
         </mesh>
-        {/* Cyan DRL Headlights */}
         <mesh position={[-0.65, 0.24, -2.19]}>
           <boxGeometry args={[0.42, 0.12, 0.05]} />
           <meshBasicMaterial color="#22d3ee" />
@@ -752,12 +1076,23 @@ export default function LivingSystems() {
           <boxGeometry args={[0.42, 0.12, 0.05]} />
           <meshBasicMaterial color="#22d3ee" />
         </mesh>
-        {/* Flaring Red Taillights */}
+        {/* Soft additive headlight cone beam */}
+        <mesh position={[0, 0.06, -5.8]} rotation={[-Math.PI / 2, 0, 0]}>
+          <coneGeometry args={[2.2, 7.2, 12, 1, true]} />
+          <meshBasicMaterial
+            ref={cruiserBeamMatRef}
+            color="#bae6fd"
+            transparent
+            opacity={0.06}
+            depthWrite={false}
+            side={THREE.DoubleSide}
+            blending={THREE.AdditiveBlending}
+          />
+        </mesh>
         <mesh position={[0, 0.26, 2.19]}>
           <boxGeometry args={[1.55, 0.12, 0.05]} />
           <meshBasicMaterial ref={cruiserBrakeMatRef} color="#7a1929" />
         </mesh>
-        {/* Wheels */}
         <mesh ref={flWheelRef} position={[-1.0, -0.18, -1.3]} rotation={[0, 0, Math.PI / 2]}>
           <cylinderGeometry args={[0.36, 0.36, 0.24, 12]} />
           <meshStandardMaterial color="#0f172a" roughness={0.9} />
@@ -775,6 +1110,15 @@ export default function LivingSystems() {
           <meshStandardMaterial color="#0f172a" roughness={0.9} />
         </mesh>
       </group>
+
+      {/* Pooled Brake-Dust Particles */}
+      <instancedMesh ref={dustRef} args={[undefined, undefined, BRAKE_DUST_COUNT]}>
+        <dodecahedronGeometry args={[0.45, 0]} />
+        <meshBasicMaterial color="#cbd5e1" transparent opacity={0.42} depthWrite={false} />
+      </instancedMesh>
+
+      {/* Reality Lens Ghost Coast Line */}
+      <primitive object={coastGhostLine} />
 
       {/* Autonomous Traffic Cars */}
       {trafficRef.current.map((tc, i) => (
@@ -805,6 +1149,20 @@ export default function LivingSystems() {
           <mesh position={[0.58, 0.08, 1.94]}>
             <boxGeometry args={[0.38, 0.12, 0.04]} />
             <meshBasicMaterial color="#fef08a" />
+          </mesh>
+          <mesh position={[0, 0.02, 4.9]} rotation={[Math.PI / 2, 0, 0]}>
+            <coneGeometry args={[1.7, 5.8, 10, 1, true]} />
+            <meshBasicMaterial
+              ref={(el) => {
+                trafficBeamMatsRef.current[i] = el;
+              }}
+              color="#fef08a"
+              transparent
+              opacity={0.045}
+              depthWrite={false}
+              side={THREE.DoubleSide}
+              blending={THREE.AdditiveBlending}
+            />
           </mesh>
           <mesh position={[0, 0.1, -1.94]}>
             <boxGeometry args={[1.4, 0.12, 0.04]} />
@@ -868,7 +1226,7 @@ export default function LivingSystems() {
         </mesh>
       ))}
 
-      {/* West Pier Twin-Arc Projectiles */}
+      {/* West Pier Twin-Arc Projectiles + Apex Sprite Labels */}
       <mesh ref={realBallRef}>
         <sphereGeometry args={[0.55, 12, 12]} />
         <meshBasicMaterial color="#22d3ee" />
@@ -879,9 +1237,15 @@ export default function LivingSystems() {
       </mesh>
       <primitive object={realTrailLine} />
       <primitive object={wrongTrailLine} />
+      <sprite ref={realSpriteRef} scale={[5.6, 1.15, 1]}>
+        <spriteMaterial map={realLabelTex} transparent depthWrite={false} />
+      </sprite>
+      <sprite ref={wrongSpriteRef} scale={[5.6, 1.15, 1]}>
+        <spriteMaterial map={wrongLabelTex} transparent depthWrite={false} />
+      </sprite>
 
-      {/* Holographic Harbor Blvd Braking Barrier Zone */}
-      <group position={[0, 0, 18]}>
+      {/* Dynamic Amber Wrong-Rule Braking Barrier */}
+      <group ref={brakingBarrierGroupRef} position={[0, 0, BRAKE_ZONE_START_Z - 18]}>
         <mesh position={[-7.6, 1.5, 0]}>
           <boxGeometry args={[0.28, 3.0, 0.28]} />
           <meshStandardMaterial color="#1f2937" />
@@ -899,6 +1263,14 @@ export default function LivingSystems() {
             opacity={0.14}
             side={THREE.DoubleSide}
           />
+        </mesh>
+      </group>
+
+      {/* Cyan Reality Stopping-Distance Caliper */}
+      <group ref={realityCaliperGroupRef} visible={false} position={[0, 0, BRAKE_ZONE_START_Z - 32]}>
+        <mesh position={[0, 0.14, 0]}>
+          <boxGeometry args={[14.8, 0.22, 0.32]} />
+          <meshBasicMaterial color="#22d3ee" transparent opacity={0.85} />
         </mesh>
       </group>
     </group>

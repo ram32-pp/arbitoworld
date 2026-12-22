@@ -48,10 +48,9 @@ export default function MeridianBayClient() {
     return () => clearTimeout(t);
   }, [toast, toastTone]);
 
-  const handleCompile = useCallback(
-    async (e: FormEvent) => {
-      e.preventDefault();
-      const trimmed = prompt.trim();
+  const submitRulePrompt = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim();
       if (!trimmed || isCompiling) return;
       const store = useWorldStore.getState();
       store.setCompiling(true);
@@ -107,8 +106,24 @@ export default function MeridianBayClient() {
         store.setCompiling(false);
       }
     },
-    [prompt, isCompiling, rule.scenarioId]
+    [isCompiling, rule.scenarioId]
   );
+
+  const handleCompile = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      await submitRulePrompt(prompt);
+    },
+    [prompt, submitRulePrompt]
+  );
+
+  const QUICK_CHIPS = [
+    { label: 'Zero gravity', prompt: 'zero gravity after launch' },
+    { label: '2× gravity', prompt: 'gravity is twice as strong' },
+    { label: 'F = mv', prompt: 'F = mv constant force needed to keep moving' },
+    { label: 'Braking v²', prompt: 'stopping distance scales linearly with speed' },
+    { label: 'Velocity = Height', prompt: 'velocity is equals to the height it gains' },
+  ];
 
   const exportHash = encodeShareHash({ v: 1, mode: 'split', rule });
   const wrongColor = getWrongRuleColor(hud.divergencePct);
@@ -299,6 +314,40 @@ export default function MeridianBayClient() {
           </div>
         )}
 
+        {/* 6 One-Click Anomaly Chips */}
+        <div className="mb-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          {QUICK_CHIPS.map((chip) => (
+            <button
+              key={chip.label}
+              type="button"
+              disabled={isCompiling}
+              onClick={() => void submitRulePrompt(chip.prompt)}
+              className="shrink-0 h-6 px-2.5 rounded-full bg-[#0E1117]/88 hover:bg-[#161B24] border border-white/[0.12] hover:border-[#22D3EE]/45 text-[10.5px] font-mono text-[#E2E8F0] transition-colors whitespace-nowrap disabled:opacity-45"
+            >
+              {chip.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              const st = useWorldStore.getState();
+              if (st.sunState === 'day') {
+                st.teleportTo(44, -4);
+                st.startSunCountdown();
+              } else {
+                st.restoreDaylight();
+              }
+            }}
+            className={`shrink-0 h-6 px-2.5 rounded-full border text-[10.5px] font-mono transition-colors whitespace-nowrap ${
+              sunState === 'day'
+                ? 'bg-[#F59E0B]/12 hover:bg-[#F59E0B]/22 border-[#F59E0B]/45 text-[#F59E0B]'
+                : 'bg-[#F43F5E]/18 hover:bg-[#F43F5E]/28 border-[#F43F5E]/50 text-[#F43F5E]'
+            }`}
+          >
+            {sunState === 'day' ? 'Sun Vanishes' : 'Restore Sun'}
+          </button>
+        </div>
+
         <div className="rounded-lg bg-[#0E1117]/92 border border-white/[0.1] backdrop-blur-sm overflow-hidden">
           <form onSubmit={handleCompile} className="flex items-center gap-2 px-3 h-10 border-b border-white/[0.07]">
             <span
@@ -344,6 +393,7 @@ export default function MeridianBayClient() {
               <span className="hidden md:inline text-[#5B6577]">[V] Lens</span>
               <span className="hidden md:inline text-[#5B6577]">[Tab] Phone</span>
               <span className="hidden lg:inline text-[#5B6577]">[M] Audio</span>
+              <span className="hidden lg:inline text-[#5B6577]">[L] Lock</span>
               <span className="hidden md:inline text-[#5B6577]">[P] Stats</span>
             </div>
             <button
